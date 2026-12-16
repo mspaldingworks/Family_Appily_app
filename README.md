@@ -24,6 +24,13 @@ Phase 0 (foundation) and Phase 1 (profile picker, weekly chart, card frames, com
 
 Open the project with `FamilyAppily.xcodeproj`, or regenerate it from `project.yml` via `xcodegen generate` (`brew install xcodegen`) if you change the project structure.
 
+### Calendar hub (2026-12-16, branch `calendar-hub`)
+
+The Calendar tab is now a family wall calendar: person filter, Day / Week / Month,
+events in each person's colour, meals per day, and a shopping list beside it (a
+Reminders list). Google calendars arrive through the Google account on the device.
+See CLAUDE.md §6.1.
+
 ## Build order
 
 Phases are defined in §9 of `CLAUDE.md`. Run them in order; each is a self-contained prompt for Claude Code. Do not skip ahead — later phases assume the data layer from earlier ones. Remaining: Phase 2/3 (calendar), Phase 5 (reward system UI), Phase 6's widgets, Phase 7 (Mac), Phase 8 (Watch), Phase 9 (cross-platform audit).

@@ -307,44 +307,50 @@ private struct ChoreTile: View {
     private var occ: ChoreOccurrence { dash.occurrence }
     private var color: ChoreColor { occ.colorToken.flatMap(ChoreColor.init(rawValue:)) ?? .default(forID: occ.choreID) }
 
+    // Split from `body` so the compiler can type-check the modifier chain in
+    // reasonable time (Xcode 27 gave up on it as one expression).
+    private var face: some View {
+        VStack(spacing: 2) {
+            Image(systemName: occ.sfSymbol)
+                .font(.title2)
+                .foregroundStyle(color.onColor)
+            Text("\(occ.ticketValue)")
+                .font(.system(.title, design: .rounded).weight(.heavy))
+                .foregroundStyle(color.onColor)
+                .minimumScaleFactor(0.5)
+                .lineLimit(1)
+        }
+        .frame(width: 78, height: 78)
+        .background(color.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(color.onColor.opacity(0.55), style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
+                .padding(5)
+        )
+        .overlay(alignment: .topTrailing) {
+            if dash.isDone {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.body)
+                    .symbolRenderingMode(.palette)
+                    .foregroundStyle(.white, .green)
+                    .padding(3)
+            }
+        }
+        // A rotation (weekly) chore carries the rotation glyph so it's
+        // recognisable as this-week's shared chore among the daily tiles.
+        .overlay(alignment: .topLeading) {
+            if occ.isRotationResolved {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(color.onColor)
+                    .padding(4)
+            }
+        }
+    }
+
     var body: some View {
         Button(action: onToggle) {
-            VStack(spacing: 2) {
-                Image(systemName: occ.sfSymbol)
-                    .font(.title2)
-                    .foregroundStyle(color.onColor)
-                Text("\(occ.ticketValue)")
-                    .font(.system(.title, design: .rounded).weight(.heavy))
-                    .foregroundStyle(color.onColor)
-                    .minimumScaleFactor(0.5)
-                    .lineLimit(1)
-            }
-            .frame(width: 78, height: 78)
-            .background(color.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(color.onColor.opacity(0.55), style: StrokeStyle(lineWidth: 2, dash: [5, 4]))
-                    .padding(5)
-            )
-            .overlay(alignment: .topTrailing) {
-                if dash.isDone {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.body)
-                        .symbolRenderingMode(.palette)
-                        .foregroundStyle(.white, .green)
-                        .padding(3)
-                }
-            }
-            // A rotation (weekly) chore carries the rotation glyph so it's
-            // recognisable as this-week's shared chore among the daily tiles.
-            .overlay(alignment: .topLeading) {
-                if occ.isRotationResolved {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(color.onColor)
-                        .padding(4)
-                }
-            }
+            face
             .opacity(dash.isDone ? 0.5 : 1)
             // Red glowing border for a held-over (overdue) chore.
             .overlay(

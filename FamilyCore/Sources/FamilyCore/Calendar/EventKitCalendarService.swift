@@ -55,7 +55,10 @@ public final class EventKitCalendarService {
                     id: cal.calendarIdentifier,
                     title: cal.title,
                     color: Self.rgba(cal.cgColor),
-                    matchedChild: CalendarSource.child(forCalendarTitle: cal.title)
+                    matchedChild: CalendarSource.child(forCalendarTitle: cal.title),
+                    accountTitle: cal.source?.title ?? "",
+                    accountKind: Self.accountKind(cal),
+                    allowsWrites: cal.allowsContentModifications
                 )
             }
             .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -85,11 +88,84 @@ public final class EventKitCalendarService {
                 calendarID: event.calendar.calendarIdentifier,
                 calendarTitle: calendarTitle,
                 color: Self.rgba(event.calendar.cgColor),
-                childID: CalendarSource.child(forCalendarTitle: calendarTitle)
+                childID: CalendarSource.child(forCalendarTitle: calendarTitle),
+                location: event.location.flatMap { $0.isEmpty ? nil : $0 }
             )
         }
         #else
         return []
+        #endif
+    }
+
+    public enum WriteError: LocalizedError {
+        case noAccess, calendarMissing, readOnly, emptyTitle, failed(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .noAccess: return "Calendar access is off."
+            case .calendarMissing: return "That calendar isn't on this device any more."
+            case .readOnly: return "That calendar can't be changed from here."
+            case .emptyTitle: return "Give the event a name."
+            case .failed(let message): return message
+            }
+        }
+    }
+
+    /// The calendar the device uses for new events, if it can take writes.
+    public var defaultWritableCalendarID: String? {
+        #if canImport(EventKit)
+        guard let cal = store.defaultCalendarForNewEvents, cal.allowsContentModifications else { return nil }
+        return cal.calendarIdentifier
+        #else
+        return nil
+        #endif
+    }
+
+    /// Saves a new event into the calendar the adult picked (Google, iCloud…);
+    /// EventKit hands it to that account, so it reaches Google Calendar too.
+    /// Returns the new event's identifier, for undo.
+    @discardableResult
+    public func createEvent(_ draft: EventDraft) throws -> String {
+        #if canImport(EventKit)
+        guard access == .granted else { throw WriteError.noAccess }
+        let title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw WriteError.emptyTitle }
+        guard let cal = store.calendar(withIdentifier: draft.calendarID) else { throw WriteError.calendarMissing }
+        guard cal.allowsContentModifications else { throw WriteError.readOnly }
+        let event = EKEvent(eventStore: store)
+        event.calendar = cal
+        event.title = title
+        event.isAllDay = draft.isAllDay
+        event.startDate = draft.start
+        event.endDate = max(draft.end, draft.start)
+        let location = draft.location.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !location.isEmpty { event.location = location }
+        do {
+            try store.save(event, span: .thisEvent, commit: true)
+        } catch {
+            throw WriteError.failed(error.localizedDescription)
+        }
+        return event.eventIdentifier ?? ""
+        #else
+        throw WriteError.noAccess
+        #endif
+    }
+
+    /// Removes one event this screen created (used by Undo right after adding).
+    public func removeEvent(id: String) {
+        #if canImport(EventKit)
+        guard access == .granted, !id.isEmpty, let event = store.event(withIdentifier: id) else { return }
+        try? store.remove(event, span: .thisEvent, commit: true)
+        #endif
+    }
+
+    /// Posted when anything in the device's calendar database changes (a Google
+    /// sync landing, an edit in the Calendar app). Screens reload on it.
+    public static var storeChanged: Notification.Name {
+        #if canImport(EventKit)
+        return .EKEventStoreChanged
+        #else
+        return Notification.Name("FamilyAppilyEventStoreChanged")
         #endif
     }
 
@@ -169,6 +245,22 @@ public final class EventKitCalendarService {
     }
 
     #if canImport(EventKit)
+    private static func accountKind(_ cal: EKCalendar) -> CalendarAccountKind {
+        if cal.type == .birthday { return .birthdays }
+        if cal.type == .subscription { return .subscribed }
+        guard let source = cal.source else { return .other }
+        let type: String
+        switch source.sourceType {
+        case .calDAV: type = "calDAV"
+        case .exchange: type = "exchange"
+        case .local: type = "local"
+        case .subscribed: type = "subscribed"
+        case .birthdays: type = "birthdays"
+        default: type = "other"
+        }
+        return CalendarAccountKind.classify(sourceType: type, sourceTitle: source.title)
+    }
+
     private static func rgba(_ cgColor: CGColor?) -> CalendarRGBA? {
         guard let cgColor, let components = cgColor.components else { return nil }
         switch components.count {

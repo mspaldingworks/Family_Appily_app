@@ -24,6 +24,7 @@ public enum FamilyModelContainer {
             TicketLedgerEntry.self,
             SeedMarker.self,
             FamilySettings.self,
+            PlannedMeal.self,
         ])
     }
 
