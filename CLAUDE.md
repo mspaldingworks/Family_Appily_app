@@ -155,6 +155,15 @@ The four platforms are not one UI scaled up and down. Each has non-negotiable na
 - Handle the ugly cases explicitly: recurring events, all-day events, timezone shifts, declined invitations, and calendars that lose write permission.
 - Quick-add for events and tasks must be reachable in **≤2 taps from launch** for an adult.
 
+### 6.1 The calendar hub, meals and shopping (2026-12-16)
+
+The Calendar tab is a family wall calendar in the spirit of HeyNori's: a row of people to filter by (Everyone, each child, Grown-ups), Day / Week / Month, every event in its person's colour with their initial, each day's meals, and one bottom **Add** button (event, meal, shopping item). Week is seven Sunday-first columns when there is room (iPad, Mac), a list of days otherwise.
+
+- **Google calendars come in only through the Google account added to the device** (Settings ▸ Apps ▸ Calendar ▸ Calendar Accounts; Mac: Internet Accounts). The app never signs in to Google. The Calendars sheet groups calendars by account and sets **whose** each calendar is (`CalendarOwnership`): a calendar named after a child is theirs automatically; others default to Everyone. Choices are per device because EventKit calendar ids are.
+- **Shopping list = a Reminders list the adult picks** (her choice, 2026-12-16), so Siri, the Watch and an adult on another Apple ID who shares the list all work. Sections (Produce, Dairy & Eggs…) are worked out on the device from the item name; the amount lives in the reminder's notes. Anyone may check items off (reversible); adding is adult-gated.
+- **Meals = `PlannedMeal` in SwiftData** (her choice, 2026-12-16, over writing them into a Google calendar): Breakfast / Lunch / Dinner / Snack per day, filed under a "yyyy-MM-dd" day key so time-zone changes never move a meal. "Add ingredients to shopping list" puts the missing ones on the Reminders list.
+- Adding an event writes to the calendar the adult picks (Google first by default) and offers Undo; removing a meal offers Undo. On the Mac these actions are ungated, like its Parents area.
+
 ---
 
 ## 7. Design language
@@ -291,5 +300,5 @@ That last item is the real acceptance criterion. The rest are how we get there.
 - [x] **Backend decision — resolved 2026-08-31.** D4 stands for all data: local SwiftData + CloudKit private database, no server. The companion `Famiy_Appily_api` repo holds only versioned static JSON contracts (chores, rotation, tickets) served as files — no running service. See `ARCHITECTURE_DECISION.md` in the API repo.
 - [ ] Whether Finley and Maryn have their own individual-goal earn items — Arthur's therapy items were deliberately not copied across
 - [ ] Answers to `openQuestions` in `family.json`, `derivationNotes.needsConfirmation` in `tickets.json`, and the Vault question in `tickets.json`
-- [ ] List of the calendars to aggregate and who owns each
+- [ ] List of the calendars to aggregate and who owns each (now set in-app per device: Calendar ▸ Calendars ▸ Whose)
 - [ ] The current reward tiers and what they cost in earned units

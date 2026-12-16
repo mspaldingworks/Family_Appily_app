@@ -21,8 +21,12 @@
 	<key>LSUIElement</key>
 	<false/>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Family Appily shows your family's calendars next to each kid's chores in one place. It reads events only from the calendars you choose.</string>
+	<string>Family Appily shows your family's calendars, including Google calendars on this device, next to each kid's chores. It shows only the calendars you choose and adds events only to the calendar you pick.</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>Family Appily shows your family's calendars next to each kid's chores in one place. It reads events only from the calendars you choose.</string>
+	<string>Family Appily shows your family's calendars, including Google calendars on this device, next to each kid's chores. It shows only the calendars you choose and adds events only to the calendar you pick.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Family Appily keeps the family shopping list in the Reminders list you choose, so Siri and anyone you share that list with can add to it.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Family Appily keeps the family shopping list in the Reminders list you choose, so Siri and anyone you share that list with can add to it.</string>
 </dict>
 </plist>

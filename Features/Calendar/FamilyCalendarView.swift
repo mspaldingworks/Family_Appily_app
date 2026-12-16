@@ -2,111 +2,393 @@ import FamilyCore
 import SwiftData
 import SwiftUI
 
-/// The compiled family calendar (CLAUDE.md §6): one screen that aggregates the
-/// family's calendars — including the "Finley/Arthur/Maryn" Google calendars,
-/// read through EventKit so nothing leaves Apple's ecosystem (§5) — and overlays
-/// each kid's chore assignments onto their dates in that kid's identity colour.
+/// The family calendar hub (CLAUDE.md §6), laid out like a family wall
+/// calendar: a row of people to filter by, Day / Week / Month, every event in
+/// its person's colour, each day's meals, and the shopping list alongside.
 ///
-/// Chores render straight from SwiftData, so this screen is useful the moment
-/// it opens, even before calendar access is granted; real events fill in on top
-/// once the family's account is connected. An adaptive admin-style surface, so
-/// it uses system colours that follow Light/Dark Mode; identity is carried by a
-/// `dotFill` colour bar (a shape, per the ChildTheme contract) plus the name.
+/// Calendars come through EventKit, so the family's Google calendars arrive via
+/// the Google account on the device and nothing leaves Apple's ecosystem (§5).
+/// Kids' chores render straight from SwiftData, so the screen is useful before
+/// calendar access is granted. Meals are SwiftData too (`PlannedMeal`); the
+/// shopping list is a Reminders list (`ShoppingListView`).
 struct FamilyCalendarView: View {
     @Query(sort: \Child.name) private var children: [Child]
     @Query private var assignments: [ChoreAssignment]
     @Query private var chores: [Chore]
     @Query private var choreCards: [ChoreCard]
-
     @Query private var familySettings: [FamilySettings]
+    @Query private var meals: [PlannedMeal]
 
-    // Synced family-wide settings (see FamilySettings); same names as the old
-    // per-device @AppStorage so the rest of the view is untouched.
-    private var settings: FamilySettings? { familySettings.first }
-    private var rotationEpochISO8601: String { settings?.rotationEpochISO8601 ?? "" }
-    private var weeklyChoreTicketValue: Int { settings?.weeklyChoreTicketValue ?? 5 }
+    @Environment(\.modelContext) private var modelContext
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.adultGateRequired) private var adultGateRequired
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var service = EventKitCalendarService()
     @State private var access: EventKitCalendarService.Access = .notDetermined
     @State private var events: [CalendarEventItem] = []
     @State private var sources: [CalendarSource] = []
     @State private var lastSync: ChoreSyncSummary?
+    @StateObject private var gate = AdultGate()
+
+    @AppStorage("familyCalendar.span") private var spanRaw = CalendarSpan.week.rawValue
+    @AppStorage("familyCalendar.person") private var personKey = ""
     @AppStorage("familyCalendar.hiddenIDs") private var hiddenIDsCSV = ""
+    @AppStorage("familyCalendar.owners") private var ownersText = ""
     @AppStorage("familyCalendar.writeThrough") private var writeThroughEnabled = false
 
-    private let horizonDays = 14
+    @State private var anchor = Date()
+    @State private var showShopping = false
+    @State private var showSources = false
+    @State private var eventRequest: EventRequest?
+    @State private var mealRequest: MealRequest?
+    @State private var detailItem: HubItem?
+    @State private var undo: UndoNote?
+    /// The calendar's own width, which shrinks when the shopping list is open
+    /// beside it; seven columns need about 700 points to stay readable.
+    @State private var contentWidth: CGFloat = 0
+
+    private var span: CalendarSpan { CalendarSpan(rawValue: spanRaw) ?? .week }
+    private var spanBinding: Binding<CalendarSpan> {
+        Binding(get: { span }, set: { spanRaw = $0.rawValue })
+    }
+    private var personFilter: CalendarOwner? { CalendarOwner(storageKey: personKey) }
+    private var personBinding: Binding<CalendarOwner?> {
+        Binding(get: { personFilter }, set: { personKey = $0?.storageKey ?? "" })
+    }
+
+    /// Wide enough for seven side-by-side columns and roomy month cells.
+    private var isRoomy: Bool {
+        guard !typeSize.isAccessibilitySize, contentWidth >= 700 else { return false }
+        #if os(iOS)
+        return sizeClass == .regular
+        #else
+        return true
+        #endif
+    }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                if access != .granted { connectBanner }
-                if writeThroughEnabled, let sync = lastSync, !sync.skippedChildren.isEmpty {
-                    writeThroughWarning(sync.skippedChildren)
-                }
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    PersonFilterBar(people: people, selection: personBinding)
+                        .padding(.horizontal, -16)
 
-                let days = buildDays()
-                if days.isEmpty {
-                    ContentUnavailableView(
-                        "Nothing scheduled",
-                        systemImage: "calendar",
-                        description: Text("Chores and events for the next two weeks will show up here.")
-                    )
-                    .padding(.top, 40)
-                } else {
-                    ForEach(days) { day in
-                        daySection(day)
+                    if access != .granted { connectBanner }
+                    if writeThroughEnabled, let sync = lastSync, !sync.skippedChildren.isEmpty {
+                        writeThroughWarning(sync.skippedChildren)
                     }
+
+                    Picker("View", selection: spanBinding) {
+                        ForEach(CalendarSpan.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("Calendar view")
+
+                    navigator
+
+                    content
                 }
+                .padding()
+                // Room for the bottom bar so the last row isn't hidden behind it.
+                .padding(.bottom, 8)
             }
-            .padding()
+            .onAppear { scrollToToday(reader) }
+            .onChange(of: spanRaw) { _, _ in scrollToToday(reader) }
+            .onChange(of: isRoomy) { _, _ in scrollToToday(reader) }
         }
-        .navigationTitle("Family Calendar")
-        .toolbar {
-            if access == .granted && !sources.isEmpty {
-                ToolbarItem(placement: .primaryAction) { calendarFilterMenu }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { contentWidth = proxy.size.width }
+                    .onChange(of: proxy.size.width) { _, width in contentWidth = width }
             }
+        }
+        .safeAreaInset(edge: .bottom) { bottomBar }
+        .navigationTitle("Calendar")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar { toolbar }
+        .inspector(isPresented: $showShopping) {
+            ShoppingListView(asAdult: asAdult, onClose: { showShopping = false })
+                .inspectorColumnWidth(min: 280, ideal: 340, max: 440)
+        }
+        .sheet(isPresented: $showSources, onDismiss: { Task { await reload() } }) {
+            CalendarSourcesView(
+                sources: sources,
+                children: children,
+                hiddenIDsCSV: $hiddenIDsCSV,
+                ownersText: $ownersText,
+                writeThroughEnabled: $writeThroughEnabled
+            )
+        }
+        .sheet(item: $eventRequest) { request in
+            EventEditorSheet(request: request, sources: sources, service: service) { id, title, source in
+                undo = .event(id: id, title: title, calendar: source.accountKind == .google ? "Google" : source.title)
+                Task { await reload() }
+            }
+        }
+        .sheet(item: $mealRequest) { request in
+            MealEditorSheet(request: request, allMeals: meals, onRemove: removeMeal)
+        }
+        .sheet(item: $detailItem) { item in
+            EventDetailSheet(item: item, source: eventSource(item))
         }
         .task {
             access = service.access
             if access == .granted { await reload(); syncChoreEvents() }
         }
+        .onChange(of: anchor) { _, _ in Task { await reload() } }
+        .onChange(of: spanRaw) { _, _ in Task { await reload() } }
         .onAppear { syncChoreEvents() }
         .onChange(of: writeThroughEnabled) { _, _ in syncChoreEvents() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { gate.lock() } }
+        .onReceive(NotificationCenter.default.publisher(for: EventKitCalendarService.storeChanged)) { _ in
+            Task { await reload() }
+        }
+        #if os(macOS)
+        .background {
+            // ⌘N adds an event, ⌘⇧N a shopping item (§3.8).
+            Button("New Event") { addEvent(on: anchor) }
+                .keyboardShortcut("n", modifiers: .command)
+                .hidden()
+            Button("New Shopping Item") { showShopping = true }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .hidden()
+        }
+        #endif
     }
+
+    // MARK: Layout pieces
+
+    private var navigator: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) { navigatorButtons(title: true) }
+            VStack(alignment: .leading, spacing: 8) {
+                Text(rangeTitle).font(.title3.weight(.semibold))
+                HStack(spacing: 8) { navigatorButtons(title: false) }
+            }
+        }
+    }
+
+    @ViewBuilder private func navigatorButtons(title: Bool) -> some View {
+        Button { anchor = CalendarRange.step(anchor, span: span, by: -1) } label: {
+            Image(systemName: "chevron.left").frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel("Previous \(span.title.lowercased())")
+        if title {
+            Text(rangeTitle)
+                .font(.title3.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .accessibilityAddTraits(.isHeader)
+        }
+        Button { anchor = CalendarRange.step(anchor, span: span, by: 1) } label: {
+            Image(systemName: "chevron.right").frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel("Next \(span.title.lowercased())")
+        if !title { Spacer() }
+        Button("Today") { anchor = Date() }
+            .buttonStyle(.bordered)
+            .frame(minHeight: 44)
+            .disabled(showsToday)
+    }
+
+    @ViewBuilder private var content: some View {
+        let days = buildDays()
+        let actions = HubActions(
+            openDay: { date in anchor = date; spanRaw = CalendarSpan.day.rawValue },
+            openMeal: { date, slot in planMeal(on: date, slot: slot) },
+            openItem: { item in detailItem = item }
+        )
+        switch span {
+        case .day:
+            if let day = days.first {
+                CalendarDayLayout(day: day, actions: actions)
+            }
+        case .week:
+            CalendarWeekLayout(days: days, useColumns: isRoomy, actions: actions)
+        case .month:
+            CalendarMonthLayout(days: days, month: anchor, selected: $anchor, roomy: isRoomy, actions: actions)
+        }
+    }
+
+    /// The one primary action, in the bottom third (§3.1, §3.5): Add, with the
+    /// three kinds of thing inside it. Undo sits just above after a change.
+    private var bottomBar: some View {
+        VStack(spacing: 8) {
+            if let undo { undoBanner(undo) }
+            Menu {
+                Button { addEvent(on: anchor) } label: { Label("Event", systemImage: "calendar.badge.plus") }
+                Button { planMeal(on: anchor, slot: firstOpenSlot(on: anchor)) } label: { Label("Meal", systemImage: "fork.knife") }
+                Button { showShopping = true } label: { Label("Shopping item", systemImage: "cart.badge.plus") }
+            } label: {
+                Label("Add", systemImage: "plus")
+                    .font(.headline)
+                    .frame(maxWidth: 420, minHeight: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityLabel("Add an event, meal, or shopping item")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Button { showShopping.toggle() } label: {
+                Label("Shopping list", systemImage: "cart")
+            }
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button { showSources = true } label: {
+                Label("Calendars", systemImage: "calendar.badge.checkmark")
+            }
+            .disabled(access != .granted)
+        }
+    }
+
+    @ViewBuilder private var connectBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Your Google and family calendars", systemImage: "calendar.badge.plus")
+                .font(.headline)
+            if access == .notDetermined {
+                Text("Read from the calendars on this device. You choose which.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Connect calendars") {
+                    Task {
+                        access = await service.requestAccess()
+                        if access == .granted {
+                            await reload()
+                            syncChoreEvents()
+                            showSources = true
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .frame(minHeight: 44)
+            } else {
+                Text("Calendar access is off. Turn it on in Settings. Chores and meals still show.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color.accentColor.opacity(0.12)))
+    }
+
+    private func writeThroughWarning(_ kids: [ChildID]) -> some View {
+        let names = kids.map { id in children.first { $0.id == id.rawValue }?.name ?? id.rawValue.capitalized }
+            .joined(separator: ", ")
+        return Label("Add a calendar named \(names) to this device to sync their chores.", systemImage: "exclamationmark.triangle")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func undoBanner(_ note: UndoNote) -> some View {
+        HStack(spacing: 12) {
+            Text(note.message)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Undo") { performUndo(note) }
+                .buttonStyle(.bordered)
+                .frame(minHeight: 44)
+            Button { undo = nil } label: {
+                Image(systemName: "xmark").frame(minWidth: 44, minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.12)))
+        .frame(maxWidth: 520)
+    }
+
+    /// On a phone the week is a long list starting Sunday; open it at today.
+    private func scrollToToday(_ reader: ScrollViewProxy) {
+        guard span == .week, !isRoomy else { return }
+        let today = Calendar.current.startOfDay(for: .now)
+        guard visibleDays.contains(today) else { return }
+        DispatchQueue.main.async { reader.scrollTo(today, anchor: .top) }
+    }
+
+    // MARK: People
+
+    private var people: [HubPerson] {
+        var result = [HubPerson(owner: nil, name: "Everyone", color: .accentColor, child: nil)]
+        for child in children {
+            result.append(HubPerson(owner: .child(child.id), name: child.name, color: ChildTheme.theme(for: child).dotFill, child: child))
+        }
+        result.append(HubPerson(owner: .grownUps, name: "Grown-ups", color: .gray, child: nil))
+        return result
+    }
+
+    private var childNames: [(id: String, name: String)] { children.map { ($0.id, $0.name) } }
 
     // MARK: Data
 
-    private var interval: DateInterval {
-        let cal = Calendar.current
-        let start = cal.startOfDay(for: .now)
-        let end = cal.date(byAdding: .day, value: horizonDays, to: start) ?? start
-        return DateInterval(start: start, end: end)
-    }
+    private var settings: FamilySettings? { familySettings.first }
 
     private var rotationEpoch: Date? {
-        rotationEpochISO8601.isEmpty ? nil : ISO8601DateFormatter().date(from: rotationEpochISO8601)
+        guard let iso = settings?.rotationEpochISO8601, !iso.isEmpty else { return nil }
+        return ISO8601DateFormatter().date(from: iso)
     }
 
-    private var rotationContract: RotationContract? {
-        try? BundledContractSource().loadRotation()
+    private var visibleDays: [Date] { CalendarRange.days(for: span, anchor: anchor) }
+    private var visibleInterval: DateInterval { CalendarRange.interval(for: span, anchor: anchor) }
+
+    private var showsToday: Bool {
+        visibleDays.contains { Calendar.current.isDateInToday($0) } && (span != .month || Calendar.current.isDateInToday(anchor))
     }
 
-    private var occurrences: [ChoreOccurrence] {
-        ChoreCalendarProjector.occurrences(
+    private var rangeTitle: String {
+        switch span {
+        case .day:
+            let text = HubFormat.dayLong.string(from: anchor)
+            return Calendar.current.isDateInToday(anchor) ? "Today · \(text)" : text
+        case .week:
+            guard let first = visibleDays.first, let last = visibleDays.last else { return "" }
+            return "\(HubFormat.monthDay.string(from: first)) – \(HubFormat.monthDay.string(from: last))"
+        case .month:
+            return HubFormat.monthYear.string(from: anchor)
+        }
+    }
+
+    private func occurrences(in interval: DateInterval) -> [ChoreOccurrence] {
+        let recurring = ChoreCalendarProjector.occurrences(
             in: interval,
             children: children.compactMap(\.childID),
             assignments: assignments,
             chores: chores,
             rotationEpoch: rotationEpoch,
-            rotationContract: rotationContract,
-            weeklyTicketValue: weeklyChoreTicketValue
+            rotationContract: try? BundledContractSource().loadRotation(),
+            weeklyTicketValue: settings?.weeklyChoreTicketValue ?? 5
         )
         .map(withCardStyle)
+
+        // One-off, due-date chores (no recurring assignment rows) on their date.
+        let calendar = Calendar.current
+        let oneOff: [ChoreOccurrence] = choreCards.compactMap { card in
+            guard !card.scheduleIsRecurring, let due = card.dueDate,
+                  interval.contains(due), let child = ChildID(rawValue: card.childID) else { return nil }
+            return ChoreOccurrence(
+                id: "due|\(card.id)", childID: child, choreID: card.choreID, label: card.label,
+                sfSymbol: card.sfSymbol, date: calendar.startOfDay(for: due), isRotationResolved: false,
+                ticketValue: card.ticketValue, colorToken: card.colorToken
+            )
+        }
+        return recurring + oneOff
     }
 
-    /// Attaches each chore's card colour + ticket value so the calendar shows the
-    /// same mini card tile as the weekly chart. Rotation slots (no card) keep the
-    /// projector defaults and fall back to a default colour in the row.
+    /// Attaches each chore's card colour + ticket value, as the weekly chart shows.
     private func withCardStyle(_ occ: ChoreOccurrence) -> ChoreOccurrence {
         guard let card = choreCards.first(where: { $0.childID == occ.childID.rawValue && $0.choreID == occ.choreID }) else { return occ }
         return ChoreOccurrence(
@@ -116,47 +398,109 @@ struct FamilyCalendarView: View {
         )
     }
 
-    /// One-off, due-date chores (which keep no recurring assignment rows) shown
-    /// on their date, in the kid's identity colour like any other chore.
-    private var dueDateOccurrences: [ChoreOccurrence] {
-        let calendar = Calendar.current
-        return choreCards.compactMap { card in
-            guard !card.scheduleIsRecurring, let due = card.dueDate,
-                  interval.contains(due), let child = ChildID(rawValue: card.childID) else { return nil }
-            return ChoreOccurrence(
-                id: "due|\(card.id)",
-                childID: child,
-                choreID: card.choreID,
-                label: card.label,
-                sfSymbol: card.sfSymbol,
-                date: calendar.startOfDay(for: due),
-                isRotationResolved: false,
-                ticketValue: card.ticketValue,
-                colorToken: card.colorToken
+    private func buildDays() -> [HubDay] {
+        let cal = Calendar.current
+        let interval = visibleInterval
+        let overrides = CalendarOwnership.decode(ownersText)
+        let childByID = Dictionary(children.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var byDay: [Date: [HubItem]] = [:]
+
+        for occ in occurrences(in: interval) {
+            let owner = CalendarOwner.child(occ.childID.rawValue)
+            guard CalendarOwnership.isVisible(owner: owner, filter: personFilter) else { continue }
+            let child = childByID[occ.childID.rawValue]
+            let theme = ChildTheme.theme(for: occ.childID)
+            let item = HubItem(
+                id: "chore-\(occ.id)", kind: .chore(occ), owner: owner,
+                ownerName: child?.name ?? occ.childID.rawValue.capitalized,
+                color: theme.dotFill, ink: theme.textInk,
+                title: occ.label, symbol: occ.sfSymbol, isAllDay: true, start: nil
             )
+            byDay[cal.startOfDay(for: occ.date), default: []].append(item)
+        }
+
+        for event in events {
+            let owner = CalendarOwnership.owner(
+                calendarID: event.calendarID, calendarTitle: event.calendarTitle,
+                overrides: overrides, children: childNames
+            )
+            guard CalendarOwnership.isVisible(owner: owner, filter: personFilter) else { continue }
+            let calendarColor = event.color.map(Color.init(rgba:)) ?? .gray
+            var color = calendarColor
+            var ink = Color.primary
+            var name: String?
+            switch owner {
+            case .child(let id):
+                if let child = childByID[id] {
+                    let theme = ChildTheme.theme(for: child)
+                    color = theme.dotFill
+                    ink = theme.textInk
+                    name = child.name
+                }
+            case .grownUps:
+                name = "Grown-ups"
+                ink = .gray
+            case .family:
+                break
+            }
+            for day in CalendarRange.daysCovered(start: event.start, end: event.end, within: interval) {
+                // A timed event that started on an earlier day shows as all-day-ish
+                // on the days it carries into, so it sorts with the all-day items.
+                let startsToday = cal.isDate(event.start, inSameDayAs: day)
+                let item = HubItem(
+                    id: "event-\(event.id)-\(MealDay.key(for: day))", kind: .event(event), owner: owner,
+                    ownerName: name, color: color, ink: ink, title: event.title, symbol: nil,
+                    isAllDay: event.isAllDay, start: event.isAllDay || !startsToday ? nil : event.start
+                )
+                byDay[day, default: []].append(item)
+            }
+        }
+
+        let mealsByDay = Dictionary(grouping: meals, by: \.dayKey)
+        return visibleDays.map { day in
+            let items = (byDay[day] ?? []).sorted(by: Self.itemOrder)
+            var dayMeals: [MealSlot: PlannedMeal] = [:]
+            for meal in (mealsByDay[MealDay.key(for: day)] ?? []).sorted(by: { $0.updatedAt > $1.updatedAt }) where dayMeals[meal.slot] == nil {
+                dayMeals[meal.slot] = meal
+            }
+            return HubDay(date: day, items: items, meals: dayMeals)
         }
     }
 
-    private var childByID: [ChildID: Child] {
-        Dictionary(children.compactMap { child in child.childID.map { ($0, child) } }, uniquingKeysWith: { first, _ in first })
+    /// All-day events, then timed events by start, then chores, so the
+    /// family's real plans lead each day.
+    private static func itemOrder(_ lhs: HubItem, _ rhs: HubItem) -> Bool {
+        func rank(_ item: HubItem) -> Int {
+            switch item.kind {
+            case .chore: return 2
+            case .event: return item.start == nil ? 0 : 1
+            }
+        }
+        let (l, r) = (rank(lhs), rank(rhs))
+        if l != r { return l < r }
+        if let ls = lhs.start, let rs = rhs.start, ls != rs { return ls < rs }
+        if lhs.ownerName != rhs.ownerName { return (lhs.ownerName ?? "") < (rhs.ownerName ?? "") }
+        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 
-    /// Calendars the family has hidden, persisted so the curation sticks across
-    /// launches (it was previously in-memory `@State` and reset every time).
-    private var hiddenCalendarIDs: Set<String> {
-        Set(hiddenIDsCSV.split(separator: ",").map(String.init))
+    private func eventSource(_ item: HubItem) -> CalendarSource? {
+        guard case .event(let event) = item.kind else { return nil }
+        return sources.first { $0.id == event.calendarID }
     }
 
-    private func hideCalendar(_ id: String) {
-        var ids = hiddenCalendarIDs
-        ids.insert(id)
-        hiddenIDsCSV = ids.sorted().joined(separator: ",")
-        Task { await reload() }
+    private func firstOpenSlot(on date: Date) -> MealSlot {
+        let key = MealDay.key(for: date)
+        let planned = Set(meals.filter { $0.dayKey == key }.map(\.slot))
+        return MealSlot.allCases.first { !planned.contains($0) } ?? .dinner
     }
 
-    private func showAllCalendars() {
-        hiddenIDsCSV = ""
-        Task { await reload() }
+    @MainActor private func reload() async {
+        guard service.access == .granted else { return }
+        access = .granted
+        sources = service.sources()
+        let hidden = Set(hiddenIDsCSV.split(separator: ",").map(String.init))
+        let visible = Set(sources.map(\.id)).subtracting(hidden)
+        events = service.events(in: visibleInterval, calendarIDs: visible)
     }
 
     /// Writes (or, when the toggle is off, clears) each kid's chores in their
@@ -168,231 +512,87 @@ struct FamilyCalendarView: View {
         )
     }
 
-    @MainActor private func reload() async {
-        sources = service.sources()
-        let visible = Set(sources.map(\.id)).subtracting(hiddenCalendarIDs)
-        events = service.events(in: interval, calendarIDs: visible)
-    }
+    // MARK: Actions (adult-gated, §4)
 
-    // MARK: Day grouping
-
-    private enum AgendaItem: Identifiable {
-        case chore(ChoreOccurrence)
-        case event(CalendarEventItem)
-
-        var id: String {
-            switch self {
-            case .chore(let c): return "chore-\(c.id)"
-            case .event(let e): return "event-\(e.id)"
-            }
-        }
-
-        /// All-day items and chores sort to the top of a day; timed events by start.
-        var sortTime: Date? {
-            switch self {
-            case .chore: return nil
-            case .event(let e): return e.isAllDay ? nil : e.start
-            }
+    private func asAdult(_ reason: String, _ action: @escaping () -> Void) {
+        guard adultGateRequired else { action(); return }
+        Task { @MainActor in
+            if await gate.requestAccess(reason: reason) { action() }
         }
     }
 
-    private struct DayBucket: Identifiable {
-        let id: Date
-        let items: [AgendaItem]
-    }
-
-    private func buildDays() -> [DayBucket] {
-        let cal = Calendar.current
-        var byDay: [Date: [AgendaItem]] = [:]
-        for occ in occurrences + dueDateOccurrences {
-            byDay[cal.startOfDay(for: occ.date), default: []].append(.chore(occ))
-        }
-        for event in events where interval.contains(event.start) {
-            byDay[cal.startOfDay(for: event.start), default: []].append(.event(event))
-        }
-        return byDay.keys.sorted().map { key in
-            let items = byDay[key, default: []].sorted { lhs, rhs in
-                switch (lhs.sortTime, rhs.sortTime) {
-                case (nil, nil): return false
-                case (nil, _): return true
-                case (_, nil): return false
-                case (let l?, let r?): return l < r
-                }
+    private func addEvent(on date: Date) {
+        guard access == .granted else {
+            Task {
+                access = await service.requestAccess()
+                if access == .granted { await reload() }
             }
-            return DayBucket(id: key, items: items)
+            return
         }
+        asAdult("Add an event to the family calendar") { eventRequest = EventRequest(date: date) }
     }
 
-    // MARK: Views
+    private func planMeal(on date: Date, slot: MealSlot) {
+        asAdult("Plan a meal") { mealRequest = MealRequest(date: date, slot: slot) }
+    }
 
-    private func daySection(_ day: DayBucket) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(dayHeader(day.id))
-                .font(.headline)
-            ForEach(day.items) { item in
-                switch item {
-                case .chore(let occ): choreRow(occ)
-                case .event(let event): eventRow(event)
-                }
-            }
+    private func removeMeal(_ meal: PlannedMeal) {
+        let snapshot = MealSnapshot(meal)
+        modelContext.delete(meal)
+        try? modelContext.save()
+        undo = .meal(snapshot)
+    }
+
+    private func performUndo(_ note: UndoNote) {
+        switch note {
+        case .meal(let snapshot):
+            modelContext.insert(snapshot.restore())
+            try? modelContext.save()
+        case .event(let id, _, _):
+            service.removeEvent(id: id)
+            Task { await reload() }
         }
+        undo = nil
+        AccessibilityNotification.Announcement("Undone").post()
     }
-
-    private func choreRow(_ occ: ChoreOccurrence) -> some View {
-        let theme = ChildTheme.theme(for: occ.childID)
-        let name = childByID[occ.childID]?.name ?? occ.childID.rawValue.capitalized
-        let choreColor = occ.colorToken.flatMap(ChoreColor.init(rawValue:)) ?? .default(forID: occ.choreID)
-        return HStack(spacing: 10) {
-            // Mini card tile (chore colour + icon), matching the weekly chart.
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(choreColor.fill)
-                .frame(width: 34, height: 34)
-                .overlay(
-                    Image(systemName: occ.sfSymbol)
-                        .font(.callout)
-                        .foregroundStyle(choreColor.onColor)
-                )
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                // The child (whose chore) — the calendar mixes kids, so keep it.
-                Text(name)
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
-                Text(occ.label)
-                    .font(.body)
-            }
-            Spacer()
-            HStack(spacing: 3) {
-                Image(systemName: "star.fill").font(.caption2)
-                Text("\(occ.ticketValue)").font(.subheadline).fontWeight(.semibold)
-            }
-            .foregroundStyle(.secondary)
-            .accessibilityHidden(true)
-        }
-        .padding(10)
-        // Child-tinted background keeps the "whose chore" context on the calendar.
-        .background(RoundedRectangle(cornerRadius: 12).fill(theme.dotFill.opacity(0.12)))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(name)'s chore: \(occ.label), \(occ.ticketValue) ticket\(occ.ticketValue == 1 ? "" : "s")")
-    }
-
-    private func eventRow(_ event: CalendarEventItem) -> some View {
-        let color = event.color.map(Color.init(rgba:)) ?? .secondary
-        return HStack(spacing: 10) {
-            Capsule().fill(color).frame(width: 5, height: 36)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(event.title)
-                    .font(.body)
-                Text(eventSubtitle(event))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.08)))
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(event.title), \(eventSubtitle(event))")
-    }
-
-    @ViewBuilder private var connectBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("See your family's calendars here", systemImage: "calendar.badge.plus")
-                .font(.headline)
-            if access == .notDetermined {
-                Text("Add your Google/Apple calendars alongside each kid's chores — read-only, and only the calendars you choose.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("Show our calendars") {
-                    Task {
-                        access = await service.requestAccess()
-                        if access == .granted { await reload() }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .frame(minHeight: 44)
-            } else {
-                Text("Calendar access is off. Turn it on in Settings ▸ Family Appily to add your family's events. Chores still show below.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(RoundedRectangle(cornerRadius: 16).fill(Color.accentColor.opacity(0.12)))
-    }
-
-    private var calendarFilterMenu: some View {
-        Menu {
-            // Only the calendars currently shown are listed; tapping one removes
-            // it. Hidden calendars are deliberately not offered here — the single
-            // "Show all calendars" reset is the only way back, so this stays a
-            // short list of just the family's chosen calendars.
-            ForEach(sources.filter { !hiddenCalendarIDs.contains($0.id) }) { source in
-                Button {
-                    hideCalendar(source.id)
-                } label: {
-                    Label(source.title, systemImage: "checkmark.square.fill")
-                }
-            }
-            if !hiddenCalendarIDs.isEmpty {
-                Divider()
-                Button {
-                    showAllCalendars()
-                } label: {
-                    Label("Show all calendars", systemImage: "arrow.counterclockwise")
-                }
-            }
-        } label: {
-            Label("Calendars", systemImage: "line.3.horizontal.decrease.circle")
-        }
-    }
-
-    private func writeThroughWarning(_ kids: [ChildID]) -> some View {
-        let names = kids.map { childByID[$0]?.name ?? $0.rawValue.capitalized }.joined(separator: ", ")
-        return Label(
-            "Add a calendar named \(names) to this device to sync their chores.",
-            systemImage: "exclamationmark.triangle"
-        )
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: Formatting
-
-    private func dayHeader(_ date: Date) -> String {
-        let cal = Calendar.current
-        if cal.isDateInToday(date) { return "Today · " + Self.headerFormatter.string(from: date) }
-        if cal.isDateInTomorrow(date) { return "Tomorrow · " + Self.headerFormatter.string(from: date) }
-        return Self.headerFormatter.string(from: date)
-    }
-
-    private func eventSubtitle(_ event: CalendarEventItem) -> String {
-        let time = event.isAllDay
-            ? "All day"
-            : "\(Self.timeFormatter.string(from: event.start))–\(Self.timeFormatter.string(from: event.end))"
-        return "\(time) · \(event.calendarTitle)"
-    }
-
-    private static let headerFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.setLocalizedDateFormatFromTemplate("EEEEMMMd")
-        return f
-    }()
-
-    private static let timeFormatter: DateFormatter = {
-        let f = DateFormatter()
-        f.timeStyle = .short
-        f.dateStyle = .none
-        return f
-    }()
 }
 
-private extension Color {
-    init(rgba: CalendarRGBA) {
-        self.init(.sRGB, red: rgba.red, green: rgba.green, blue: rgba.blue, opacity: rgba.alpha)
+// MARK: Undo
+
+/// The last change that can be taken back from the banner (§3.5: undo, not a
+/// confirmation dialog). It stays until dismissed or replaced; it never times out.
+enum UndoNote {
+    case meal(MealSnapshot)
+    case event(id: String, title: String, calendar: String)
+
+    var message: String {
+        switch self {
+        case .meal(let m): return "Removed \(m.title)."
+        case .event(_, let title, let calendar): return "Added “\(title)” to \(calendar)."
+        }
+    }
+}
+
+/// A removed meal's values, so Undo can put it back exactly.
+struct MealSnapshot {
+    let id: String
+    let dayKey: String
+    let slot: MealSlot
+    let title: String
+    let ingredientsText: String
+    let note: String
+
+    init(_ meal: PlannedMeal) {
+        id = meal.id
+        dayKey = meal.dayKey
+        slot = meal.slot
+        title = meal.title
+        ingredientsText = meal.ingredientsText
+        note = meal.note
+    }
+
+    func restore() -> PlannedMeal {
+        PlannedMeal(id: id, dayKey: dayKey, slot: slot, title: title, ingredientsText: ingredientsText, note: note)
     }
 }
 
@@ -400,7 +600,7 @@ private extension Color {
 
 @MainActor private func previewContainer() -> ModelContainer {
     let container = try! ModelContainer(
-        for: Child.self, Chore.self, ChoreAssignment.self, ChoreCard.self, FamilySettings.self,
+        for: Child.self, Chore.self, ChoreAssignment.self, ChoreCard.self, FamilySettings.self, PlannedMeal.self,
         configurations: ModelConfiguration(isStoredInMemoryOnly: true)
     )
     let ctx = container.mainContext
@@ -414,10 +614,13 @@ private extension Color {
                      sfSymbol: "bed.double.fill", category: nil, note: nil, ticketValue: 4))
     ctx.insert(Chore(id: "dishes", type: .fixed, defaultLabel: "Empty the dishwasher",
                      sfSymbol: "dishwasher.fill", category: nil, note: nil, ticketValue: 2))
-    for weekday in Weekday.allCases {
+    for weekday in [Weekday.monday, .wednesday, .friday] {
         ctx.insert(ChoreAssignment(childID: "finley", choreID: "make-bed", weekday: weekday, displayLabelOverride: nil))
         ctx.insert(ChoreAssignment(childID: "maryn", choreID: "dishes", weekday: weekday, displayLabelOverride: nil))
     }
+    let today = MealDay.key(for: .now)
+    ctx.insert(PlannedMeal(dayKey: today, slot: .dinner, title: "Taco night", ingredientsText: "tortillas\n1 lb ground beef\ncheddar"))
+    ctx.insert(PlannedMeal(dayKey: today, slot: .breakfast, title: "Pancakes"))
     return container
 }
 

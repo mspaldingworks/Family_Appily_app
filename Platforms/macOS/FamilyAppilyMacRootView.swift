@@ -12,6 +12,7 @@ struct FamilyAppilyMacRootView: View {
 
     enum Item: String, CaseIterable, Identifiable {
         case home = "Home"
+        case calendar = "Calendar"
         case rotation = "Family Rotation"
         case parents = "Parents"
 
@@ -20,6 +21,7 @@ struct FamilyAppilyMacRootView: View {
         var systemImage: String {
             switch self {
             case .home: return "house.fill"
+            case .calendar: return "calendar"
             case .rotation: return "arrow.triangle.2.circlepath"
             case .parents: return "gearshape.fill"
             }
@@ -59,6 +61,10 @@ struct FamilyAppilyMacRootView: View {
         switch selection {
         case .home:
             ProfilePickerView().navigationTitle("Home")
+        case .calendar:
+            // Ungated on the Mac for the same reason as Parents below.
+            NavigationStack { FamilyCalendarView() }
+                .environment(\.adultGateRequired, false)
         case .rotation:
             FamilyRotationView().navigationTitle("Family Rotation")
         case .parents:
